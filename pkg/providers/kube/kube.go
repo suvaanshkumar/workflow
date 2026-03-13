@@ -23,19 +23,21 @@ import (
 	"fmt"
 
 	"cuelang.org/go/cue"
-	"cuelang.org/go/cue/cuecontext"
+	jsonpatch "github.com/evanphx/json-patch"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+
 	cuexruntime "github.com/kubevela/pkg/cue/cuex/runtime"
 	"github.com/kubevela/pkg/multicluster"
 	"github.com/kubevela/pkg/util/k8s"
 	"github.com/kubevela/pkg/util/k8s/patch"
 
-	"github.com/kubevela/workflow/pkg/cue/model"
 	"github.com/kubevela/workflow/pkg/cue/model/value"
 	providertypes "github.com/kubevela/workflow/pkg/providers/types"
 )
@@ -197,56 +199,116 @@ func ApplyInParallel(ctx context.Context, params *ApplyInParallelParams) (*Apply
 }
 
 // Patch patch CR in cluster.
+//
+// patchType controls the patch strategy:
+//   - "auto" (default): StrategicMergePatch for native k8s resources, MergePatch (RFC 7396) for CRDs.
+//     Handles scalar/object field replacement for all resource types.
+//   - "json-patch": RFC 6902 JSON Patch using the jsonPatch field. Supports precise array operations
+//     (append, replace by index, remove) for both CRDs and native resources.
+//   - "server-side-apply": Server-Side Apply with field ownership. The patch field is merged into
+//     value and sent as an apply operation. Works for both CRDs and native resources; CRDs benefit
+//     most when their schema declares x-kubernetes-list-type/x-kubernetes-list-map-keys.
 func Patch(ctx context.Context, params *providertypes.Params[cue.Value]) (cue.Value, error) {
-	handlers := getHandlers(params.RuntimeParams)
 	parameter := params.Params.LookupPath(cue.ParsePath("$params"))
 	if !parameter.Exists() {
 		return cue.Value{}, fmt.Errorf("$params not found")
 	}
-	val := parameter.LookupPath(cue.ParsePath("value"))
 	obj := new(unstructured.Unstructured)
-	b, err := val.MarshalJSON()
+	b, err := parameter.LookupPath(cue.ParsePath("value")).MarshalJSON()
 	if err != nil {
 		return cue.Value{}, err
 	}
 	if err := json.Unmarshal(b, obj); err != nil {
 		return cue.Value{}, err
 	}
-	key := client.ObjectKeyFromObject(obj)
-	if key.Namespace == "" {
-		key.Namespace = "default"
+	if obj.GetNamespace() == "" {
+		obj.SetNamespace("default")
 	}
 	cluster, err := parameter.LookupPath(cue.ParsePath("cluster")).String()
 	if err != nil {
 		return cue.Value{}, err
 	}
 	multiCtx := handleContext(ctx, cluster)
-	if err := params.KubeClient.Get(multiCtx, key, obj); err != nil {
-		return cue.Value{}, err
-	}
-	baseVal := cuecontext.New().CompileString("").FillPath(cue.ParsePath(""), obj)
-	patcher := parameter.LookupPath(cue.ParsePath("patch"))
 
-	base, err := model.NewBase(baseVal)
-	if err != nil {
-		return cue.Value{}, err
+	patchTypeStr := "auto"
+	if pt := parameter.LookupPath(cue.ParsePath("patchType")); pt.Exists() {
+		if s, ptErr := pt.String(); ptErr == nil {
+			patchTypeStr = s
+		}
 	}
-	if err := base.Unify(patcher); err != nil {
-		return cue.Value{}, err
-	}
-	workload, err := base.Unstructured()
-	if err != nil {
-		return cue.Value{}, err
-	}
-	for k, v := range params.RuntimeParams.Labels {
-		if err := k8s.AddLabel(workload, k, v); err != nil {
+
+	for lk, lv := range params.RuntimeParams.Labels {
+		if err := k8s.AddLabel(obj, lk, lv); err != nil {
 			return cue.Value{}, err
 		}
 	}
-	if err := handlers.Apply(multiCtx, params.KubeClient, cluster, WorkflowResourceCreator, workload); err != nil {
-		return cue.Value{}, err
+
+	switch patchTypeStr {
+	case "json-patch":
+		// RFC 6902 JSON Patch — jsonPatch field contains an array of patch operations.
+		// Supports precise array element append/replace/remove for CRDs and native resources.
+		jsonPatchVal := parameter.LookupPath(cue.ParsePath("jsonPatch"))
+		if !jsonPatchVal.Exists() {
+			return cue.Value{}, fmt.Errorf("jsonPatch is required when patchType is \"json-patch\"")
+		}
+		opBytes, err := jsonPatchVal.MarshalJSON()
+		if err != nil {
+			return cue.Value{}, err
+		}
+		if err := params.KubeClient.Patch(multiCtx, obj, client.RawPatch(ktypes.JSONPatchType, opBytes)); err != nil {
+			return cue.Value{}, err
+		}
+
+	case "server-side-apply":
+		// Server-Side Apply — patch field is merged into value and sent with field ownership.
+		// Ideal for CRDs that declare x-kubernetes-list-type in their schema, as the API server
+		// can apply list-merge semantics without requiring client-side type knowledge.
+		patchVal := parameter.LookupPath(cue.ParsePath("patch"))
+		if !patchVal.Exists() {
+			return cue.Value{}, fmt.Errorf("patch is required when patchType is \"server-side-apply\"")
+		}
+		patchBytes, err := patchVal.MarshalJSON()
+		if err != nil {
+			return cue.Value{}, err
+		}
+		// Merge patch fields into the object so value (GVK/namespace/name) and patch fields are combined.
+		objBytes, err := json.Marshal(obj.Object)
+		if err != nil {
+			return cue.Value{}, err
+		}
+		mergedBytes, err := jsonpatch.MergePatch(objBytes, patchBytes)
+		if err != nil {
+			return cue.Value{}, err
+		}
+		if err := json.Unmarshal(mergedBytes, &obj.Object); err != nil {
+			return cue.Value{}, err
+		}
+		if err := params.KubeClient.Patch(multiCtx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(WorkflowResourceCreator)); err != nil {
+			return cue.Value{}, err
+		}
+
+	default: // "auto"
+		// Auto mode: StrategicMergePatch for native k8s resources (uses struct tag merge keys for
+		// arrays), MergePatch for CRDs (scalar and object field replacement works; arrays are
+		// replaced with whatever the patch specifies).
+		patchVal := parameter.LookupPath(cue.ParsePath("patch"))
+		if !patchVal.Exists() {
+			return cue.Value{}, fmt.Errorf("patch is required when patchType is \"auto\"")
+		}
+		patchBytes, err := patchVal.MarshalJSON()
+		if err != nil {
+			return cue.Value{}, err
+		}
+		pt := ktypes.MergePatchType
+		if _, err := clientgoscheme.Scheme.New(obj.GetObjectKind().GroupVersionKind()); !runtime.IsNotRegisteredError(err) {
+			pt = ktypes.StrategicMergePatchType
+		}
+		if err := params.KubeClient.Patch(multiCtx, obj, client.RawPatch(pt, patchBytes)); err != nil {
+			return cue.Value{}, err
+		}
 	}
-	return params.Params.FillPath(value.FieldPath("$returns", "result"), workload), nil
+
+	return params.Params.FillPath(value.FieldPath("$returns", "result"), obj), nil
 }
 
 // Read get CR from cluster.

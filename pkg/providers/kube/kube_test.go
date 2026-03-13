@@ -200,6 +200,102 @@ $params: {
 		Expect(pod.Spec.Containers[0].Image).To(Equal("nginx:notfound"))
 	})
 
+	It("patch with json-patch", func() {
+		ctx := context.Background()
+
+		un := testUnstructured.DeepCopy()
+		un.SetName("test-app-jsonpatch")
+		un.SetLabels(map[string]string{"test": "test"})
+		_, err := Apply(ctx, &ResourceParams{
+			Params: ResourceVars{Resource: un},
+			RuntimeParams: providertypes.RuntimeParams{
+				KubeClient: k8sClient,
+			},
+		})
+		Expect(err).ToNot(HaveOccurred())
+
+		// Use RFC 6902 JSON Patch to replace the container image by index path
+		v := cuecontext.New().CompileString(`
+$params: {
+	value: {
+		apiVersion: "v1"
+		kind:       "Pod"
+		metadata: name: "test-app-jsonpatch"
+	}
+	cluster: ""
+	patchType: "json-patch"
+	jsonPatch: [{
+		op:    "replace"
+		path:  "/spec/containers/0/image"
+		value: "nginx:json-patched"
+	}]
+}
+`)
+		_, err = Patch(ctx, &providertypes.Params[cue.Value]{
+			Params: v,
+			RuntimeParams: providertypes.RuntimeParams{
+				KubeClient: k8sClient,
+			},
+		})
+		Expect(err).ToNot(HaveOccurred())
+
+		pod := &corev1.Pod{}
+		Eventually(func() error {
+			return k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "test-app-jsonpatch"}, pod)
+		}, time.Second*2, time.Millisecond*300).Should(BeNil())
+		Expect(pod.Spec.Containers[0].Image).To(Equal("nginx:json-patched"))
+	})
+
+	It("patch with server-side-apply", func() {
+		ctx := context.Background()
+
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-ssa-configmap",
+				Namespace: "default",
+			},
+			Data: map[string]string{"key": "original"},
+		}
+		Expect(k8sClient.Create(ctx, cm)).To(Succeed())
+
+		v := cuecontext.New().CompileString(`
+$params: {
+	value: {
+		apiVersion: "v1"
+		kind:       "ConfigMap"
+		metadata: {
+			name:      "test-ssa-configmap"
+			namespace: "default"
+		}
+	}
+	cluster: ""
+	patchType: "server-side-apply"
+	patch: {
+		apiVersion: "v1"
+		kind:       "ConfigMap"
+		metadata: {
+			name:      "test-ssa-configmap"
+			namespace: "default"
+		}
+		data: key: "ssa-updated"
+	}
+}
+`)
+		_, err := Patch(ctx, &providertypes.Params[cue.Value]{
+			Params: v,
+			RuntimeParams: providertypes.RuntimeParams{
+				KubeClient: k8sClient,
+			},
+		})
+		Expect(err).ToNot(HaveOccurred())
+
+		updated := &corev1.ConfigMap{}
+		Eventually(func() error {
+			return k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "test-ssa-configmap"}, updated)
+		}, time.Second*2, time.Millisecond*300).Should(BeNil())
+		Expect(updated.Data["key"]).To(Equal("ssa-updated"))
+	})
+
 	It("list", func() {
 		ctx := context.Background()
 		for i := 2; i >= 0; i-- {

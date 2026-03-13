@@ -29,10 +29,14 @@
 	$params: {
 		// +usage=The cluster to use
 		cluster: *"" | string
-		// +usage=The resource to patch, we'll first get the resource from the cluster, then apply the patcher to it
+		// +usage=The resource to identify for patching (apiVersion, kind, metadata.name/namespace required)
 		value: {...}
-		// +usage=The patcher that will be applied to the resource, you can define the strategy of list merge through comments. Reference doc here: https://kubevela.io/docs/platform-engineers/traits/patch-trait#patch-in-workflow-step
-		patch: {...}
+		// +usage=For "auto" and "server-side-apply" patchType: the patch object to apply. For "auto", uses StrategicMergePatch for native k8s resources and MergePatch for CRDs (scalar/object replacement works; arrays are replaced with the provided value).
+		patch?: {...}
+		// +usage=For "json-patch" patchType: an array of RFC 6902 JSON Patch operations (op/path/value). Enables precise array element append, replace, or remove for both CRDs and native resources.
+		jsonPatch?: [...{...}]
+		// +usage=The patch strategy: "auto" (default - StrategicMergePatch for native k8s, MergePatch for CRDs), "json-patch" (RFC 6902 for precise array operations), or "server-side-apply" (SSA with field ownership)
+		patchType?: *"auto" | "json-patch" | "server-side-apply"
 	}
 
 	$returns?: {
